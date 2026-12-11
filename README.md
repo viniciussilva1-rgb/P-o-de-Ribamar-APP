@@ -18,3 +18,9 @@ View your app in AI Studio: https://ai.studio/apps/drive/1TnjWZIc_Tx2UCaJ5IphHO_
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
 3. Run the app:
    `npm run dev`
+
+## Automação de entregas (15h Portugal)
+
+- Existe uma Cloud Function agendada para **15:00 (Europe/Lisbon)**.
+- Ela marca como **entregues** as entregas do dia que ainda estiverem em `pending`.
+- Para clientes com frequência de pagamento **Diário**, também marca como **pago automaticamente**.

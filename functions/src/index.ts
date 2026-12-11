@@ -1,4 +1,5 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
+import { onSchedule } from "firebase-functions/v2/scheduler";
 import * as admin from "firebase-admin";
 
 // Inicializa o Firebase Admin
@@ -12,6 +13,95 @@ interface CreateDriverRequest {
   password: string;
   name: string;
 }
+
+interface ClientDeliveryDoc {
+  id: string;
+  date: string;
+  clientId: string;
+  status: "pending" | "delivered" | "not_delivered";
+  totalValue: number;
+}
+
+interface ClientDoc {
+  id: string;
+  name?: string;
+  driverId?: string;
+  routeId?: string;
+  paymentFrequency?: string;
+  lastPaymentDate?: string;
+  paymentHistory?: Array<{
+    date: string;
+    amount: number;
+    method: string;
+    receivedByAdmin?: boolean;
+    adminName?: string;
+  }>;
+  skippedDates?: string[];
+}
+
+const PORTUGAL_TIMEZONE = "Europe/Lisbon";
+const AUTO_PAYMENT_METHOD = "Automação 15h";
+const AUTO_PAYMENT_ADMIN_NAME = "Sistema (Automação 15h)";
+
+const getDateInTimeZone = (date: Date, timeZone: string): string => {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+};
+
+const normalizeText = (value: string): string => {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+};
+
+const isDailyPaymentFrequency = (frequency?: string): boolean => {
+  if (!frequency) return false;
+  return normalizeText(frequency) === "diario";
+};
+
+type BatchOperation =
+  | {
+      kind: "set";
+      ref: admin.firestore.DocumentReference;
+      data: admin.firestore.DocumentData;
+      options?: admin.firestore.SetOptions;
+    }
+  | {
+      kind: "update";
+      ref: admin.firestore.DocumentReference;
+      data: admin.firestore.UpdateData<admin.firestore.DocumentData>;
+    };
+
+const commitBatchOperations = async (operations: BatchOperation[]): Promise<void> => {
+  if (operations.length === 0) return;
+
+  const MAX_BATCH_OPS = 450;
+
+  for (let i = 0; i < operations.length; i += MAX_BATCH_OPS) {
+    const chunk = operations.slice(i, i + MAX_BATCH_OPS);
+    const batch = db.batch();
+
+    for (const operation of chunk) {
+      if (operation.kind === "set") {
+        if (operation.options) {
+          batch.set(operation.ref, operation.data, operation.options);
+        } else {
+          batch.set(operation.ref, operation.data);
+        }
+      } else {
+        batch.update(operation.ref, operation.data);
+      }
+    }
+
+    await batch.commit();
+  }
+};
 
 /**
  * Cloud Function: createDriver
@@ -288,5 +378,195 @@ export const updateDriver = onCall<{
         "Erro ao atualizar entregador."
       );
     }
+  }
+);
+
+/**
+ * Cloud Function (agendada):
+ * Todos os dias às 15:00 (horário de Portugal), marca automaticamente
+ * como entregues as entregas pendentes do dia.
+ *
+ * Regras adicionais:
+ * - Se o cliente for de pagamento diário e ainda não houver registo de pagamento do dia,
+ *   cria pagamento automático e marca como pago.
+ * - Se o entregador já marcou "não entregue", a entrega não é alterada
+ *   (pois só processamos status "pending").
+ */
+export const autoClosePendingDeliveriesAt15Lisbon = onSchedule(
+  {
+    schedule: "0 15 * * *",
+    timeZone: PORTUGAL_TIMEZONE,
+    retryCount: 0,
+  },
+  async () => {
+    const now = new Date();
+    const targetDate = getDateInTimeZone(now, PORTUGAL_TIMEZONE);
+    const nowIso = now.toISOString();
+
+    const pendingSnapshot = await db
+      .collection("client_deliveries")
+      .where("date", "==", targetDate)
+      .get();
+
+    if (pendingSnapshot.empty) {
+      console.log(`[autoClosePendingDeliveriesAt15Lisbon] Sem entregas pendentes em ${targetDate}.`);
+      return;
+    }
+
+    const pendingDeliveries = pendingSnapshot.docs
+      .map((docSnap) => {
+        const data = docSnap.data() as Omit<ClientDeliveryDoc, "id">;
+        return {
+          id: docSnap.id,
+          ...data,
+        };
+      })
+      .filter((delivery) => delivery.status === "pending");
+
+    if (pendingDeliveries.length === 0) {
+      console.log(`[autoClosePendingDeliveriesAt15Lisbon] Sem entregas pendentes em ${targetDate}.`);
+      return;
+    }
+
+    const clientIds = Array.from(new Set(pendingDeliveries.map((delivery) => delivery.clientId)));
+    const clientDocs = await Promise.all(
+      clientIds.map(async (clientId) => db.collection("clients").doc(clientId).get())
+    );
+
+    const clientsById = new Map<string, ClientDoc>();
+    for (const clientDoc of clientDocs) {
+      if (!clientDoc.exists) continue;
+      const data = clientDoc.data() as Omit<ClientDoc, "id">;
+      clientsById.set(clientDoc.id, {
+        id: clientDoc.id,
+        ...data,
+      });
+    }
+
+    const todayPaymentsSnapshot = await db
+      .collection("daily_payments_received")
+      .where("date", "==", targetDate)
+      .get();
+
+    const hasPaymentToday = new Set(
+      todayPaymentsSnapshot.docs
+        .map((docSnap) => String(docSnap.data().clientId ?? ""))
+        .filter((clientId) => clientId.length > 0)
+    );
+
+    const autoPaymentsByClient = new Map<string, { amount: number; deliveryIds: string[] }>();
+    const operations: BatchOperation[] = [];
+
+    for (const delivery of pendingDeliveries) {
+      const deliveryRef = db.collection("client_deliveries").doc(delivery.id);
+
+      operations.push({
+        kind: "update",
+        ref: deliveryRef,
+        data: {
+          status: "delivered",
+          deliveredAt: nowIso,
+          updatedAt: nowIso,
+          notDeliveredReason: admin.firestore.FieldValue.delete(),
+          valueAdjustment: admin.firestore.FieldValue.delete(),
+        },
+      });
+
+      const client = clientsById.get(delivery.clientId);
+      if (!client) continue;
+
+      if (Array.isArray(client.skippedDates) && client.skippedDates.includes(targetDate)) {
+        const clientRef = db.collection("clients").doc(client.id);
+        const newSkippedDates = client.skippedDates.filter((date) => date !== targetDate);
+        operations.push({
+          kind: "update",
+          ref: clientRef,
+          data: {
+            skippedDates: newSkippedDates,
+          },
+        });
+
+        client.skippedDates = newSkippedDates;
+      }
+
+      if (!isDailyPaymentFrequency(client.paymentFrequency)) {
+        continue;
+      }
+
+      const alreadyPaidUntilDate = typeof client.lastPaymentDate === "string" && client.lastPaymentDate >= targetDate;
+      if (alreadyPaidUntilDate || hasPaymentToday.has(client.id)) {
+        continue;
+      }
+
+      const existing = autoPaymentsByClient.get(client.id) ?? { amount: 0, deliveryIds: [] };
+      autoPaymentsByClient.set(client.id, {
+        amount: existing.amount + (delivery.totalValue || 0),
+        deliveryIds: [...existing.deliveryIds, delivery.id],
+      });
+    }
+
+    for (const [clientId, paymentInfo] of autoPaymentsByClient.entries()) {
+      const client = clientsById.get(clientId);
+      if (!client) continue;
+
+      const paymentId = `payment-auto-${clientId}-${targetDate}`;
+      const paymentRef = db.collection("daily_payments_received").doc(paymentId);
+      const roundedAmount = Number(paymentInfo.amount.toFixed(2));
+
+      operations.push({
+        kind: "set",
+        ref: paymentRef,
+        data: {
+          id: paymentId,
+          driverId: client.driverId || "",
+          clientId,
+          date: targetDate,
+          clientName: client.name || "Cliente",
+          routeId: client.routeId,
+          amount: roundedAmount,
+          method: "Outro",
+          paidUntil: targetDate,
+          referenceDeliveryIds: paymentInfo.deliveryIds,
+          receivedByAdmin: true,
+          adminName: AUTO_PAYMENT_ADMIN_NAME,
+          createdAt: nowIso,
+        },
+      });
+
+      const history = client.paymentHistory || [];
+      const hasAutoHistoryEntry = history.some(
+        (entry) => entry.date === targetDate && entry.method === AUTO_PAYMENT_METHOD
+      );
+
+      const paymentHistory = hasAutoHistoryEntry
+        ? history
+        : [
+            ...history,
+            {
+              date: targetDate,
+              amount: roundedAmount,
+              method: AUTO_PAYMENT_METHOD,
+              receivedByAdmin: true,
+              adminName: AUTO_PAYMENT_ADMIN_NAME,
+            },
+          ];
+
+      operations.push({
+        kind: "update",
+        ref: db.collection("clients").doc(clientId),
+        data: {
+          lastPaymentDate: targetDate,
+          paymentHistory,
+          currentBalance: 0,
+        },
+      });
+    }
+
+    await commitBatchOperations(operations);
+
+    console.log(
+      `[autoClosePendingDeliveriesAt15Lisbon] ${pendingDeliveries.length} entrega(s) pendente(s) processada(s) em ${targetDate}. ` +
+      `${autoPaymentsByClient.size} cliente(s) com pagamento diário marcado(s) como pago(s).`
+    );
   }
 );
